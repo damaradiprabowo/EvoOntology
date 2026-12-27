@@ -29,6 +29,13 @@ python -m pip install -e .
 python -m pip install -r requirements.txt
 ```
 
+Model-generated Python runs in a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox, so Linux with `bwrap` on `PATH` and unprivileged user namespaces enabled
+is required (for example, `sudo apt-get install bubblewrap`). Generated code can
+write only to its output folder, reads the datasets read-only, and has no network
+access. If the sandbox cannot start, the code is not executed. CPU, memory, and
+disk usage are not limited beyond a 60-second timeout.
+
 ## Execution and evaluation
 
 Run the baseline condition over all available flag files:

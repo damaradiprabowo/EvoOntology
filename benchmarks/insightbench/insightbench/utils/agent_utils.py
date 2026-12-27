@@ -1,6 +1,4 @@
-import ast
 import os
-import tempfile
 import numpy as np, pandas as pd, re, json, os, shutil, inspect
 import nbformat
 import contextlib
@@ -8,7 +6,6 @@ import io
 import os
 import re
 import subprocess
-import threading
 import traceback
 import sys
 
@@ -18,6 +15,7 @@ from insightbench import prompts
 from copy import deepcopy
 from typing import Dict
 from insightbench import tools
+from insightbench.utils.python_sandbox import DEFAULT_TIMEOUT, run_sandboxed
 from dateutil.parser import parse
 from langchain_core.messages import HumanMessage, SystemMessage
 from warnings import warn
@@ -141,183 +139,28 @@ def _extract_executable_python(text: str) -> str:
 
 class PythonREPL:
     """
-    Simulates a standalone Python REPL in an isolated subprocess with static
-    AST validation, stripped environment variables, a timeout, and a runtime
-    sys.addaudithook confining filesystem access to workdir.
+    Simulates a standalone Python REPL.
+
+    Every command runs in its own OS-level sandbox; see python_sandbox.
 
     TODO add a way to pass a random seed to the REPL
     """
 
-    _FORBIDDEN_MODULES = frozenset({
-        "os", "posix", "nt", "subprocess", "shutil", "sys", "socket", "ssl",
-        "http", "urllib", "requests", "httpx", "ftplib", "smtplib", "poplib",
-        "imaplib", "telnetlib", "ctypes", "cffi", "importlib", "builtins",
-        "pty", "tty", "termios", "fcntl", "resource", "signal",
-        "multiprocessing", "threading", "concurrent", "asyncio", "pickle",
-        "marshal", "shelve", "tempfile", "webbrowser", "runpy", "code",
-        "codeop", "venv", "pip", "ensurepip",
-    })
-    _FORBIDDEN_CALLS = frozenset({
-        "exec", "eval", "compile", "__import__", "getattr", "setattr",
-        "delattr", "globals", "locals", "vars", "breakpoint", "input",
-        "memoryview", "type",
-    })
-    _FORBIDDEN_ATTRS = frozenset({
-        "__subclasses__", "__bases__", "__mro__", "__builtins__", "__globals__",
-        "__code__", "__class__", "__dict__", "__loader__", "__spec__",
-        "__import__", "__closure__", "__func__", "__self__", "__init__",
-        "__new__", "__reduce__", "__reduce_ex__",
-    })
-
-    _AUDIT_PREAMBLE = (
-        "def _install_repl_sandbox():\n"
-        "    import os as _os, pathlib as _pathlib, sys as _sys\n"
-        "    _WORKDIR = _pathlib.Path(_os.getcwd()).resolve()\n"
-        "    _ALLOWED_READ_ROOTS = tuple(\n"
-        "        _pathlib.Path(p).resolve() for p in (\n"
-        "            [_sys.prefix, _sys.base_prefix, _sys.exec_prefix, _sys.base_exec_prefix]\n"
-        "            + [p for p in _sys.path if p]\n"
-        "        ) if p\n"
-        "    )\n"
-        "    _BLOCKED_EVENTS = frozenset({\n"
-        "        'subprocess.Popen', 'os.system', 'os.posix_spawn', 'os.spawn',\n"
-        "        'os.fork', 'os.exec', 'os.kill', 'pty.spawn', 'ctypes.dlopen',\n"
-        "        'socket.connect', 'socket.bind', 'socket.sendto', 'socket.sendmsg',\n"
-        "        'urllib.Request', 'http.client.connect',\n"
-        "    })\n"
-        "    _FS_PATH_EVENTS = frozenset({\n"
-        "        'os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.chmod',\n"
-        "        'os.chown', 'os.symlink', 'os.link', 'os.truncate', 'os.mkdir',\n"
-        "        'shutil.rmtree', 'shutil.move', 'shutil.copyfile',\n"
-        "    })\n"
-        "    def _in_workdir(_p):\n"
-        "        try:\n"
-        "            _resolved = _pathlib.Path(_os.fsdecode(_p)).resolve()\n"
-        "        except Exception:\n"
-        "            return False\n"
-        "        return _resolved == _WORKDIR or _resolved.is_relative_to(_WORKDIR)\n"
-        "    def _in_allowed_read(_p):\n"
-        "        if _in_workdir(_p):\n"
-        "            return True\n"
-        "        try:\n"
-        "            _resolved = _pathlib.Path(_os.fsdecode(_p)).resolve()\n"
-        "        except Exception:\n"
-        "            return False\n"
-        "        return any(_resolved == r or _resolved.is_relative_to(r) for r in _ALLOWED_READ_ROOTS)\n"
-        "    def _repl_audit_hook(event, args):\n"
-        "        if event in _BLOCKED_EVENTS:\n"
-        "            raise PermissionError(f'Blocked operation in PythonREPL sandbox: {event}')\n"
-        "        if event in _FS_PATH_EVENTS:\n"
-        "            for _arg in args:\n"
-        "                if isinstance(_arg, (str, bytes, _os.PathLike)) and not _in_workdir(_arg):\n"
-        "                    raise PermissionError(f'Blocked filesystem mutation outside workdir: {event}')\n"
-        "        if event == 'open':\n"
-        "            _path, _mode = args[0], (args[1] if len(args) > 1 else 'r')\n"
-        "            if isinstance(_path, int):\n"
-        "                return\n"
-        "            _is_write = isinstance(_mode, str) and any(ch in _mode for ch in ('w', 'a', 'x', '+'))\n"
-        "            if _is_write:\n"
-        "                if not _in_workdir(_path):\n"
-        "                    raise PermissionError(f'Write access denied outside workdir: {_path}')\n"
-        "            else:\n"
-        "                if not _in_allowed_read(_path):\n"
-        "                    raise PermissionError(f'Read access denied outside workdir: {_path}')\n"
-        "    _sys.addaudithook(_repl_audit_hook)\n"
-        "_install_repl_sandbox()\n"
-        "del _install_repl_sandbox\n"
-    )
-
-    _cwd_lock = threading.Lock()
-
-    def __init__(self, timeout: int = 60):
+    def __init__(self, timeout: float = DEFAULT_TIMEOUT):
         self.history = []
         self.timeout = timeout
 
-    @classmethod
-    def _validate_command_ast(cls, command: str) -> str:
-        """Validate Python code AST before execution; returns error message or empty string."""
-        try:
-            tree = ast.parse(command)
-        except SyntaxError:
-            return ""
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".")[0]
-                    if root in cls._FORBIDDEN_MODULES:
-                        return f"Import of restricted module '{alias.name}' is not allowed in PythonREPL."
-            elif isinstance(node, ast.ImportFrom):
-                root = (node.module or "").split(".")[0]
-                if root in cls._FORBIDDEN_MODULES:
-                    return f"Import from restricted module '{node.module}' is not allowed in PythonREPL."
-            elif isinstance(node, ast.Attribute):
-                if node.attr in cls._FORBIDDEN_ATTRS:
-                    return f"Access to restricted attribute '{node.attr}' is not allowed in PythonREPL."
-            elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in cls._FORBIDDEN_CALLS:
-                    return f"Call to restricted builtin '{node.func.id}' is not allowed in PythonREPL."
-
-        return ""
-
-    @staticmethod
-    def _build_safe_env(run_cwd: str) -> Dict[str, str]:
-        """Build a minimal environment for the child process without host secrets."""
-        safe_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-            "HOME": run_cwd,
-            "TMPDIR": run_cwd,
-            "MPLBACKEND": "Agg",
-        }
-        return safe_env
-
-    def run(self, command: str, workdir: str = None, timeout: int = None) -> str:
-        """Run command in a sandboxed subprocess and return (output, valid, retry_message)."""
-        run_cwd = os.path.abspath(workdir) if workdir is not None else os.getcwd()
-        effective_timeout = self.timeout if timeout is None else timeout
-
-        validation_error = self._validate_command_ast(command)
-        if validation_error:
-            return "", False, f"SecurityError: {validation_error}"
-
-        script_content = self._AUDIT_PREAMBLE + "\n" + command
-        temp_script_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                suffix=".py",
-                dir=run_cwd,
-                delete=False,
-                encoding="utf-8",
-            ) as temp_file:
-                temp_file.write(script_content)
-                temp_script_path = temp_file.name
-
-            result = subprocess.run(
-                [sys.executable, "-I", temp_script_path],
-                cwd=run_cwd,
-                env=self._build_safe_env(run_cwd),
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-            )
-
-            if result.returncode == 0:
-                self.history.append((command, workdir))
-                return result.stdout, True, ""
-            return result.stdout, False, result.stderr or f"Process exited with code {result.returncode}"
-        except subprocess.TimeoutExpired:
-            return "", False, f"TimeoutError: Code execution timed out after {effective_timeout} seconds"
-        except Exception as e:
-            return "", False, traceback.format_exc() + "\n" + str(e)
-        finally:
-            if temp_script_path and os.path.exists(temp_script_path):
-                try:
-                    os.unlink(temp_script_path)
-                except OSError:
-                    pass
+    def run(self, command: str, workdir: str = None, read_only_paths=()):
+        """Run command in a sandbox and return (stdout, valid, retry_message)."""
+        output, valid, retry_message = run_sandboxed(
+            command,
+            workdir=workdir,
+            read_only_paths=read_only_paths,
+            timeout=self.timeout,
+        )
+        if valid:
+            self.history.append((command, workdir, tuple(read_only_paths)))
+        return output, valid, retry_message
 
     def clone(self):
         """Clone the REPL from history.
@@ -327,11 +170,9 @@ class PythonREPL:
         Instead, we clone the REPL by replaying the history.
         """
         new_repl = PythonREPL(timeout=self.timeout)
-        # deepcopy of history
-        new_repl.history = deepcopy(self.history)
 
-        for command, workdir in self.history:
-            new_repl.run(command, workdir=workdir)
+        for command, workdir, read_only_paths in self.history:
+            new_repl.run(command, workdir=workdir, read_only_paths=read_only_paths)
 
         return new_repl
 
@@ -464,7 +305,9 @@ def _code_parser(code, output_folder, data_paths=None):
     code_block = _normalize_generated_code_paths(code_block, data_paths)
 
     # Run code and report any errors
-    output, valid, retry_message = PythonREPL().run(code_block, workdir=output_folder)
+    output, valid, retry_message = PythonREPL().run(
+        code_block, workdir=output_folder, read_only_paths=data_paths or ()
+    )
     if not valid:
         return "", valid, retry_message
 
@@ -1544,6 +1387,7 @@ def generate_code_v2(
         max_tool_rounds=max_tool_rounds,
         execution_tools=[EXECUTE_PYTHON_SCHEMA],
         workdir=str(output_folder_path),
+        read_only_paths=[database_path, user_database_path],
     )
 
 

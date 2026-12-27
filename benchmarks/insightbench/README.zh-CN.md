@@ -19,6 +19,8 @@ python -m pip install -e .
 python -m pip install -r requirements.txt
 ```
 
+模型生成的 Python 代码在 [bubblewrap](https://github.com/containers/bubblewrap) 沙箱中运行，因此需要 Linux、`PATH` 中可用的 `bwrap`，并启用非特权 user namespace（例如 `sudo apt-get install bubblewrap`）。生成的代码只能写入其输出目录，以只读方式访问数据集，且无网络访问权限。若沙箱无法启动，代码不会被执行。除 60 秒超时外，不限制 CPU、内存和磁盘用量。
+
 ## 执行与评估
 
 在所有可用 flag 文件上运行 baseline 条件：

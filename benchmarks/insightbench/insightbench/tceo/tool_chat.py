@@ -119,6 +119,7 @@ class ToolCallingChat:
         client: Optional[OpenAI] = None,
         execution_tools: Optional[List[dict]] = None,
         workdir: Optional[str] = None,
+        read_only_paths: Optional[List[Optional[str]]] = None,
     ):
         self.layer = layer
         self.model_name = model_name
@@ -128,6 +129,7 @@ class ToolCallingChat:
         self.client = client
         self.execution_tools = list(execution_tools or [])
         self.workdir = os.path.abspath(workdir) if workdir else None
+        self.read_only_paths = [path for path in read_only_paths or [] if path]
 
         self._verbose = os.environ.get("INSIGHTBENCH_VERBOSE", "1") == "1"
 
@@ -276,7 +278,9 @@ class ToolCallingChat:
 
         from insightbench.utils.agent_utils import PythonREPL
 
-        output, valid, error = PythonREPL().run(code, workdir=self.workdir)
+        output, valid, error = PythonREPL().run(
+            code, workdir=self.workdir, read_only_paths=self.read_only_paths
+        )
 
         if valid:
             self._last_executed_code = code
