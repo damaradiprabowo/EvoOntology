@@ -496,10 +496,17 @@ def _auto_display(obj):
             except:
                 pass
 
+    def _resolve_within_base(self, relative_path: str) -> Path:
+        """Resolve a user-supplied path and ensure it stays within base_path."""
+        candidate = (self.base_path / relative_path).resolve()
+        if not candidate.is_relative_to(self.base_path):
+            raise ValueError(f"Access denied: path escapes base directory: {relative_path}")
+        return candidate
+
     def _list_files(self, path: str = ".", pattern: str = None, recursive: bool = False) -> Dict[str, Any]:
         """List files in specified directory with table descriptions"""
         try:
-            target_path = self.base_path / path
+            target_path = self._resolve_within_base(path)
             if not target_path.exists():
                 raise ValueError(f"Path not found: {target_path}")
 
@@ -599,7 +606,7 @@ def _auto_display(obj):
     def _get_field_description(self, data_file: str) -> Dict[str, Any]:
         """Get JSON field descriptions for a CSV data file"""
         try:
-            data_file_path = self.base_path / data_file
+            data_file_path = self._resolve_within_base(data_file)
             if not data_file_path.exists():
                 raise ValueError(f"Data file not found: {data_file_path}")
 
@@ -626,8 +633,12 @@ def _auto_display(obj):
             if not json_file_path:
                 raise ValueError(f"No field description JSON file found for {data_file}")
 
+            resolved_json = json_file_path.resolve()
+            if not resolved_json.is_relative_to(self.base_path):
+                raise ValueError(f"Access denied: description file escapes base directory: {data_file}")
+
             # Read and parse JSON file
-            with open(json_file_path, 'r', encoding='utf-8') as f:
+            with open(resolved_json, 'r', encoding='utf-8') as f:
                 field_descriptions = json.load(f)
 
             return {
