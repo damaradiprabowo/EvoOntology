@@ -164,11 +164,50 @@ class SQLiteMCPServer(BaseMCPServer):
         else:
             raise ValueError(f"Unknown tool: {name}")
 
+    _ALLOWED_PRAGMAS = frozenset({
+        "table_info",
+        "table_xinfo",
+        "index_list",
+        "index_info",
+        "foreign_key_list",
+        "database_list",
+        "table_list",
+    })
+
     @contextmanager
     def _get_db_connection(self):
-        """Get database connection context manager"""
-        conn = sqlite3.connect(self.db_path)
+        """Get read-only database connection context manager with authorizer and query limits"""
+        conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row  # Allow access by column name
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+
+        allowed_actions = {
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+            sqlite3.SQLITE_RECURSIVE,
+        }
+
+        def _authorize(action, arg1, arg2, database_name, trigger):
+            if action == sqlite3.SQLITE_FUNCTION and str(arg2).lower() == "load_extension":
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA:
+                if str(arg1).lower() in self._ALLOWED_PRAGMAS:
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK if action in allowed_actions else sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(_authorize)
+
+        progress_calls = 0
+
+        def _progress():
+            nonlocal progress_calls
+            progress_calls += 1
+            return int(progress_calls > 10_000)
+
+        conn.set_progress_handler(_progress, 1000)
 
         try:
             yield conn
@@ -546,8 +585,17 @@ class SQLiteMCPServer(BaseMCPServer):
     def _describe_table(self, table_name: str) -> Dict[str, Any]:
         """Get basic table information including structure, row count, and comments"""
         with self._get_db_connection() as conn:
-            # Check if table exists
-            cursor = conn.execute(f"PRAGMA table_info(`{table_name}`)")
+            # Validate table_name against sqlite_master before formatting identifiers
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+                (table_name,),
+            ).fetchone()
+            if not exists:
+                error_msg = f"Table '{table_name}' not found"
+                raise ValueError(error_msg)
+
+            safe_name = exists[0].replace('"', '""')
+            cursor = conn.execute(f'PRAGMA table_info("{safe_name}")')
             columns = cursor.fetchall()
 
             if not columns:
@@ -592,7 +640,7 @@ class SQLiteMCPServer(BaseMCPServer):
                 })
 
             # Get row count
-            cursor = conn.execute(f"SELECT COUNT(*) FROM `{table_name}`")
+            cursor = conn.execute(f'SELECT COUNT(*) FROM "{safe_name}"')
             row_count = cursor.fetchone()[0]
 
             return {
