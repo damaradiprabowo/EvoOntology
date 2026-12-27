@@ -316,61 +316,77 @@ class CodeMCPServer(BaseMCPServer):
 
         return '\n'.join(transformed_lines)
 
+    _FORBIDDEN_MODULES = frozenset({
+        "os", "posix", "nt", "subprocess", "shutil", "sys", "socket", "ssl",
+        "http", "urllib", "requests", "httpx", "ftplib", "smtplib", "poplib",
+        "imaplib", "telnetlib", "ctypes", "cffi", "importlib", "builtins",
+        "io", "pty", "tty", "termios", "fcntl", "resource", "signal",
+        "multiprocessing", "threading", "concurrent", "asyncio", "pickle",
+        "marshal", "shelve", "tempfile", "webbrowser", "runpy", "code",
+        "codeop", "codecs", "pathlib", "glob", "zipfile", "tarfile", "gzip",
+        "bz2", "lzma", "sqlite3", "dbm", "venv", "pip", "ensurepip",
+    })
+    _FORBIDDEN_CALLS = frozenset({
+        "exec", "eval", "compile", "__import__", "getattr", "setattr",
+        "delattr", "globals", "locals", "vars", "breakpoint", "input",
+        "memoryview", "type",
+    })
+    _FORBIDDEN_WRITE_METHODS = frozenset({
+        "write", "writelines", "write_text", "write_bytes", "save", "savefig",
+        "to_csv", "to_excel", "to_json", "to_pickle", "to_parquet", "to_feather",
+        "to_hdf", "to_sql", "to_file", "export", "dump", "touch", "mkdir",
+        "makedirs", "unlink", "remove", "rmdir", "rename", "replace", "chmod",
+        "chown", "symlink_to", "hardlink_to", "system", "popen", "spawn",
+        "fork", "execv", "execve", "execl", "kill", "rmtree", "copy", "copy2",
+        "move",
+    })
+    _FORBIDDEN_ATTRS = frozenset({
+        "__subclasses__", "__bases__", "__mro__", "__builtins__", "__globals__",
+        "__code__", "__class__", "__dict__", "__loader__", "__spec__",
+        "__import__", "__closure__", "__func__", "__self__", "__init__",
+        "__new__", "__reduce__", "__reduce_ex__",
+    })
+
     def _check_file_write_operations(self, code: str) -> str:
-        """Check for file writing operations and return warning if found"""
-        import re
+        """AST-based static check blocking dangerous imports, dynamic execution, and write operations."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as exc:
+            return f"Syntax error in code: {exc}"
 
-        # Patterns that indicate file writing operations
-        write_patterns = [
-            r'open\s*\([^)]*[\'"]w[\'"]',  # open(..., 'w')
-            r'open\s*\([^)]*[\'"]a[\'"]',  # open(..., 'a')
-            r'open\s*\([^)]*[\'"]x[\'"]',  # open(..., 'x')
-            r'open\s*\([^)]*[\'"]wb[\'"]', # open(..., 'wb')
-            r'open\s*\([^)]*[\'"]ab[\'"]', # open(..., 'ab')
-            r'open\s*\([^)]*[\'"]xb[\'"]', # open(..., 'xb')
-            r'\.write\s*\(',               # .write(
-            r'\.writelines\s*\(',          # .writelines(
-            r'\.save\s*\(',                # .save(
-            r'\.savefig\s*\(',             # .savefig(
-            r'\.to_csv\s*\(',              # .to_csv(
-            r'\.to_excel\s*\(',            # .to_excel(
-            r'\.to_json\s*\(',             # .to_json(
-            r'\.to_pickle\s*\(',           # .to_pickle(
-            r'\.dump\s*\(',                # .dump(
-            r'\.dumps\s*\(',               # .dumps(
-            r'pickle\.dump\s*\(',          # pickle.dump(
-            r'json\.dump\s*\(',            # json.dump(
-            r'np\.save\s*\(',              # np.save(
-            r'np\.savez\s*\(',             # np.savez(
-            r'np\.savetxt\s*\(',           # np.savetxt(
-            r'plt\.savefig\s*\(',          # plt.savefig(
-            r'fig\.savefig\s*\(',          # fig.savefig(
-            r'\.to_file\s*\(',             # .to_file(
-            r'\.export\s*\(',              # .export(
-            r'Path\s*\([^)]*\)\.write_text\s*\(',  # Path(...).write_text(
-            r'Path\s*\([^)]*\)\.write_bytes\s*\(', # Path(...).write_bytes(
-            r'Path\s*\([^)]*\)\.touch\s*\(',       # Path(...).touch(
-            r'Path\s*\([^)]*\)\.mkdir\s*\(',       # Path(...).mkdir(
-            r'Path\s*\([^)]*\)\.makedirs\s*\(',    # Path(...).makedirs(
-            r'os\.makedirs\s*\(',          # os.makedirs(
-            r'os\.mkdir\s*\(',             # os.mkdir(
-            r'os\.remove\s*\(',            # os.remove(
-            r'os\.unlink\s*\(',            # os.unlink(
-            r'os\.rename\s*\(',            # os.rename(
-            r'os\.replace\s*\(',           # os.replace(
-            r'shutil\.copy\s*\(',          # shutil.copy(
-            r'shutil\.copy2\s*\(',         # shutil.copy2(
-            r'shutil\.move\s*\(',          # shutil.move(
-            r'shutil\.rmtree\s*\(',        # shutil.rmtree(
-            r'with\s+open\s*\([^)]*[\'"]w[\'"]',  # with open(..., 'w')
-            r'with\s+open\s*\([^)]*[\'"]a[\'"]',  # with open(..., 'a')
-            r'with\s+open\s*\([^)]*[\'"]x[\'"]',  # with open(..., 'x')
-        ]
-
-        # Check for file writing patterns
-        for pattern in write_patterns:
-            if re.search(pattern, code, re.IGNORECASE):
-                return "Warning: File write operations detected. Code execution is prohibited. You can not do any write, save, create, or modify operations."
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if root in self._FORBIDDEN_MODULES:
+                        return f"Forbidden import detected: {alias.name}. Code execution is prohibited."
+            elif isinstance(node, ast.ImportFrom):
+                root = (node.module or "").split(".", 1)[0]
+                if root in self._FORBIDDEN_MODULES:
+                    return f"Forbidden import detected: {node.module}. Code execution is prohibited."
+            elif isinstance(node, ast.Attribute):
+                if node.attr in self._FORBIDDEN_ATTRS or node.attr.startswith("__"):
+                    return f"Forbidden attribute access detected: {node.attr}. Code execution is prohibited."
+            elif isinstance(node, ast.Name):
+                if node.id in self._FORBIDDEN_ATTRS or node.id in {"os", "sys", "subprocess", "shutil", "__builtins__"}:
+                    return f"Forbidden identifier detected: {node.id}. Code execution is prohibited."
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    if node.func.id in self._FORBIDDEN_CALLS:
+                        return f"Forbidden call detected: {node.func.id}(). Code execution is prohibited."
+                    if node.func.id == "open":
+                        mode_node = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "mode":
+                                mode_node = kw.value
+                        if mode_node is not None:
+                            if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+                                return "File open() mode must be a read-only string literal. Code execution is prohibited."
+                            if any(flag in mode_node.value for flag in ("w", "a", "x", "+")):
+                                return "Warning: File write operations detected. Code execution is prohibited."
+                elif isinstance(node.func, ast.Attribute):
+                    if node.func.attr in self._FORBIDDEN_WRITE_METHODS:
+                        return f"Warning: Forbidden operation detected (.{node.func.attr}). Code execution is prohibited."
 
         return None
 
@@ -381,25 +397,25 @@ class CodeMCPServer(BaseMCPServer):
         # Add detailed debug log
         code_lines = len(code.split('\n'))
 
-        # Check for file write operations first
-        write_warning = self._check_file_write_operations(code)
+        # Basic preprocessing - unescape newlines BEFORE security validation
+        processed_code = code.strip()
+        if '\\n' in code and '\n' not in code:
+            processed_code = code.replace('\\n', '\n').replace('\\t', '\t').replace('\\r', '\r').strip()
+
+        # Check for forbidden imports, dynamic execution, and file write operations
+        write_warning = self._check_file_write_operations(processed_code)
         if write_warning:
             return {
                 "success": False,
                 "error": write_warning,
                 "base_path": str(self.base_path),
                 "code_length": len(code),
-                "code_lines": len(code.split('\n'))
+                "code_lines": len(processed_code.split('\n'))
             }
 
         # Validate timeout
         if timeout > 300:
             timeout = 300
-
-        # Basic preprocessing - only handle escaped newlines
-        processed_code = code.strip()
-        if '\\n' in code and '\n' not in code:
-            processed_code = code.replace('\\n', '\n').replace('\\t', '\t').replace('\\r', '\r').strip()
 
         # Transform code to auto-print interactive expressions
         processed_code = self._transform_code_for_interactive_output(processed_code)
@@ -411,14 +427,14 @@ class CodeMCPServer(BaseMCPServer):
         # Create temporary Python script
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as temp_file:
-                # Prepare the code with base path and common imports
+                # Prepare the code with base path, common imports, and runtime audit hook
                 full_code = f"""
-import sys
-import os
+import sys as _sys
+import os as _os
 import pandas as pd
 import numpy as np
 import json
-from pathlib import Path
+from pathlib import Path as _Path
 
 # Configure pandas and numpy to show full information
 pd.set_option('display.max_columns', None)
@@ -428,8 +444,51 @@ pd.set_option('display.max_colwidth', None)
 np.set_printoptions(threshold=np.inf, linewidth=np.inf)
 
 # Set base path for data access
-BASE_PATH = Path(r"{self.base_path}")
-os.chdir(BASE_PATH)
+BASE_PATH = _Path({str(self.base_path)!r}).resolve()
+_os.chdir(BASE_PATH)
+
+# Install runtime audit hook to enforce read-only execution, block subprocess/network,
+# and prevent file writes or path escapes outside BASE_PATH.
+_BLOCKED_EVENTS = frozenset({{
+    "subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.forkpty",
+    "os.spawn", "os.exec", "os.remove", "os.unlink", "os.rename", "os.rmdir",
+    "os.mkdir", "os.chmod", "os.chown", "os.truncate", "os.symlink", "os.link",
+    "shutil.rmtree", "shutil.copyfile", "shutil.move", "socket.connect",
+    "socket.bind", "socket.sendto", "urllib.Request", "http.client.connect",
+}})
+_WRITE_FLAGS = (
+    getattr(_os, "O_WRONLY", 0)
+    | getattr(_os, "O_RDWR", 0)
+    | getattr(_os, "O_CREAT", 0)
+    | getattr(_os, "O_TRUNC", 0)
+    | getattr(_os, "O_APPEND", 0)
+)
+_STDLIB_PREFIXES = tuple(
+    str(_Path(p).resolve()) for p in _sys.path if p
+)
+
+def _security_audit_hook(event, args):
+    if event in _BLOCKED_EVENTS:
+        raise PermissionError(f"Blocked runtime operation: {{event}}")
+    if event == "open":
+        path_arg, mode_arg, flags_arg = args[0], args[1], args[2]
+        if isinstance(mode_arg, str) and any(ch in mode_arg for ch in ("w", "a", "x", "+")):
+            raise PermissionError(f"Write mode blocked: {{mode_arg}}")
+        if isinstance(flags_arg, int) and (flags_arg & _WRITE_FLAGS):
+            raise PermissionError("Write open flags blocked")
+        if isinstance(path_arg, (str, bytes, _os.PathLike)):
+            try:
+                resolved = _Path(_os.fsdecode(path_arg)).resolve()
+            except Exception:
+                return
+            if not (
+                resolved.is_relative_to(BASE_PATH)
+                or any(str(resolved).startswith(prefix) for prefix in _STDLIB_PREFIXES)
+            ):
+                raise PermissionError(f"Read access outside base directory blocked: {{path_arg}}")
+
+_sys.addaudithook(_security_audit_hook)
+del _sys, _os, _Path, _security_audit_hook
 
 # Helper function to auto-display results like in Jupyter
 def _auto_display(obj):
